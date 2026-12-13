@@ -1,30 +1,219 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::error::Error;
+use std::fmt::{self, Display, Formatter, format, write};
+use std::os::unix::raw::ino_t;
+use std::str::FromStr;
 // use std::io::Read;
 
 use crate::utils::{esc, find_crlf, generate_headers_as_vec, trim_header_value};
 use crate::utils::{hexval, is_token};
 
 // TODO: Rewrite all, so i can call decode function only
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ParseError {
+    Both,
+    Truncated,
+    Incomplete,
+    LineEnding,
+    BadName,
+    BadEncoding,
+    BadChunk,
+    BadLength,
+    NoColon,
+    Host,
+    UnsupportedMethod(String),
+    BadRequest(String),
+}
+
+impl ParseError {
+    pub fn is_incomplete(&self) -> bool {
+        matches!(self, Self::Incomplete | Self::Truncated)
+    }
+
+    pub fn status_code(&self) -> u16 {
+        match self {
+            Self::BadEncoding => 501,
+            Self::UnsupportedMethod(_) => 501,
+            _ => 400,
+        }
+    }
+
+    pub fn as_str(&self) -> Cow<'_, str> {
+        match self {
+            ParseError::Both => Cow::Borrowed("both Content-Length and Transfer-Encoding present"),
+            ParseError::Truncated => Cow::Borrowed("body truncated"),
+            ParseError::Incomplete => Cow::Borrowed("incomplete headers"),
+            ParseError::LineEnding => Cow::Borrowed("invalid line ending(expected CLRL"),
+            ParseError::BadName => Cow::Borrowed("invalid header field name"),
+            ParseError::BadEncoding => Cow::Borrowed("unsupported or invalid Transfer-Encoding"),
+            ParseError::BadChunk => Cow::Borrowed("malformed chunked encoding"),
+            ParseError::BadLength => Cow::Borrowed("invalid Content-Length"),
+            ParseError::NoColon => Cow::Borrowed("header missing colon"),
+            ParseError::Host => Cow::Borrowed("missing or invalid Host header"),
+            ParseError::UnsupportedMethod(method) => {
+                Cow::Owned(format!("unsupported method {}", method))
+            }
+            ParseError::BadRequest(msg) => Cow::Borrowed(msg.as_str()),
+        }
+    }
+}
+
+impl Display for ParseError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.status_code(), self.as_str())
+    }
+}
+
+impl Error for ParseError {}
+
+#[derive(Debug)]
 pub struct RequestLine {
     pub method: String,
     pub target: String,
     pub version: String,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub enum Method {
+    GET,
+    POST,
+    PATCH,
+    PUT,
+    DELETE,
+    HEAD,
+    OPTIONS,
+}
+
+impl FromStr for Method {
+    type Err = ParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "GET" => Ok(Self::GET),
+            "HEAD" => Ok(Self::HEAD),
+            "POST" => Ok(Self::POST),
+            "PATCH" => Ok(Self::PATCH),
+            "PUT" => Ok(Self::PUT),
+            "DELETE" => Ok(Self::DELETE),
+            "OPTIONS" => Ok(Self::OPTIONS),
+            _ => Err(ParseError::BadRequest(format!("unsupported method {}", s))),
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct Request {
+    pub method: Method,
     pub line: RequestLine,
     pub headers: HashMap<String, String>,
     pub body: Vec<u8>,
+}
+
+impl Request {
+    pub fn parse(raw: &[u8]) -> Result<(Self, u8), ParseError> {
+        todo!()
+    }
+
+    fn parse_request_line(buf: &[u8]) -> Result<(RequestLine, usize), ParseError> {
+        let end = match buf.windows(2).position(|b| b == b"\r\n") {
+            Some(pos) => pos,
+            None => {
+                if buf.contains(&b'\n') {
+                    return Err(ParseError::LineEnding);
+                }
+                return Err(ParseError::Incomplete);
+            }
+        };
+
+        let line_bytes = &buf[..end];
+        // a CR or LF left inside the line means it was not terminated by CRLF -> "400".
+        if line_bytes.contains(&b'\n') || line_bytes.contains(&b'\r') {
+            return Err(ParseError::LineEnding);
+        }
+
+        let line = str::from_utf8(line_bytes).map_err(|_| {
+            ParseError::BadRequest(String::from("invalid encoding in request line"))
+        })?;
+
+        let mut parts = line.split(' ');
+        // Exactly three non-empty fields separated by single spaces -> else "400".
+        let method_str = parts
+            .next()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ParseError::BadRequest(String::from("missing method")))?;
+        let target = parts
+            .next()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ParseError::BadRequest(String::from("missing path/target")))?;
+        let version = parts
+            .next()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ParseError::BadRequest(String::from("missing version")))?;
+
+        if parts.next().is_some() {
+            return Err(ParseError::BadRequest(String::from(
+                "too many parts in the request line",
+            )));
+        }
+        // Method only A-Z; target starts with '/' (or is "*" for OPTIONS) and every byte
+        //         is 0x21..0x7e; version is HTTP/<digit>.<digit>  -> any failure is "400".
+        let is_valid_method =
+            !method_str.is_empty() && method_str.bytes().all(|b| b.is_ascii_uppercase());
+        if !is_valid_method {
+            return Err(ParseError::BadRequest(String::from("invalid HTTP method")));
+        }
+
+        let valid_path_chars = target.bytes().all(|p| (0x21..=0x7e).contains(&p));
+        let valid_path_prefix =
+            target.starts_with("/") || (method_str == "OPTIONS" && target == "*");
+        if !valid_path_chars || !valid_path_prefix {
+            return Err(ParseError::BadRequest("invalid request target".into()));
+        }
+
+        let v_bytes = version.as_bytes();
+        let valid_version = v_bytes.len() == 8
+        // Starts with HTTP/
+        && v_bytes.starts_with(b"HTTP/")
+        // Is a digit
+        && v_bytes[5].is_ascii_digit()
+        // Is a dot
+        && v_bytes[6] == b'.'
+        // Is a digit
+        && v_bytes[7].is_ascii_digit();
+        if !valid_version {
+            return Err(ParseError::BadRequest("invalid HTTP version".into()));
+        }
+        // Method not in GET HEAD POST PUT DELETE OPTIONS PATCH
+        method_str.parse::<Method>()?;
+        // Version not HTTP/1.0 or HTTP/1.1 -> "505".
+        if !version.starts_with("HTTP/") {
+            return Err(ParseError::BadRequest("invalid HTTP version".into()));
+        }
+        Ok((
+            RequestLine {
+                method: method_str.into(),
+                target: target.into(),
+                version: version.into(),
+            },
+            (end + 2),
+        ))
+    }
+
+    fn parse_headers(buf: &[u8]) -> Result<(HashMap<String, String>, u8), ParseError> {
+        todo!()
+    }
+
+    fn parse_request_body(buf: &[u8]) -> Result<(&[u8], u8), ParseError> {
+        todo!()
+    }
 }
 
 // NOTE: Now it just returned a string response
 // Should rewrite to truly just parse request line
 // With return Result<(RequestLine, leftover: &[u8]), Box<dyn Err>>
 pub fn parse_request_line(line: &[u8]) -> String {
-    // GET /index.html HTTP/1.1
-    // POST /api/users HTTP/1.0
-    // GET /search?q=redis&page=2 HTTP/1.1
-
     // a CR or LF left inside the line means it was not terminated by CRLF -> "400".
     if line.contains(&b'\r') || line.contains(&b'\n') {
         return "400".to_string();

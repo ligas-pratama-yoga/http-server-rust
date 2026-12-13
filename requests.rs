@@ -1,8 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::error::Error;
-use std::fmt::{self, Display, Formatter, format, write};
-use std::os::unix::raw::ino_t;
+use std::fmt::{self, Display, Formatter};
 use std::str::FromStr;
 // use std::io::Read;
 
@@ -23,6 +22,7 @@ pub enum ParseError {
     BadLength,
     NoColon,
     Host,
+    UnsupportedVersion,
     UnsupportedMethod(String),
     BadRequest(String),
 }
@@ -34,8 +34,8 @@ impl ParseError {
 
     pub fn status_code(&self) -> u16 {
         match self {
-            Self::BadEncoding => 501,
-            Self::UnsupportedMethod(_) => 501,
+            Self::BadEncoding | Self::UnsupportedMethod(_) => 501,
+            Self::UnsupportedVersion => 505,
             _ => 400,
         }
     }
@@ -55,6 +55,7 @@ impl ParseError {
             ParseError::UnsupportedMethod(method) => {
                 Cow::Owned(format!("unsupported method {}", method))
             }
+            ParseError::UnsupportedVersion => Cow::Borrowed("unsupported HTTP version"),
             ParseError::BadRequest(msg) => Cow::Borrowed(msg.as_str()),
         }
     }
@@ -174,22 +175,24 @@ impl Request {
 
         let v_bytes = version.as_bytes();
         let valid_version = v_bytes.len() == 8
-        // Starts with HTTP/
-        && v_bytes.starts_with(b"HTTP/")
-        // Is a digit
-        && v_bytes[5].is_ascii_digit()
-        // Is a dot
-        && v_bytes[6] == b'.'
-        // Is a digit
-        && v_bytes[7].is_ascii_digit();
+            // Starts with HTTP/
+            && v_bytes.starts_with(b"HTTP/")
+            // Is a digit
+            && v_bytes[5].is_ascii_digit()
+            // Is a dot
+            && v_bytes[6] == b'.'
+            // Is a digit
+            && v_bytes[7].is_ascii_digit();
         if !valid_version {
             return Err(ParseError::BadRequest("invalid HTTP version".into()));
         }
+
         // Method not in GET HEAD POST PUT DELETE OPTIONS PATCH
         method_str.parse::<Method>()?;
+
         // Version not HTTP/1.0 or HTTP/1.1 -> "505".
-        if !version.starts_with("HTTP/") {
-            return Err(ParseError::BadRequest("invalid HTTP version".into()));
+        if version != "HTTP/1.0" && version != "HTTP/1.1" {
+            return Err(ParseError::UnsupportedVersion);
         }
         Ok((
             RequestLine {

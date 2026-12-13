@@ -265,7 +265,7 @@ pub fn parse_request_body(data: &[u8]) -> String {
             .and_then(|s| s.parse::<usize>().ok())
         {
             Some(n) => n,
-            None => return "400 bad-length".to_string(),
+            None => return "400 truncated".to_string(),
         };
 
         if data.len() - pos < size {

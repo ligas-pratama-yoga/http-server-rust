@@ -3,12 +3,9 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::str::FromStr;
-// use std::io::Read;
 
-use crate::utils::{esc, find_crlf, generate_headers_as_vec, trim_header_value};
+use crate::utils::{esc, find_crlf, trim_header_value};
 use crate::utils::{hexval, is_token};
-
-// TODO: Rewrite all, so i can call decode function only
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ParseError {
@@ -21,6 +18,7 @@ pub enum ParseError {
     BadChunk,
     BadLength,
     NoColon,
+    Fold,
     Host,
     UnsupportedVersion,
     UnsupportedMethod(String),
@@ -47,6 +45,7 @@ impl ParseError {
             ParseError::Incomplete => Cow::Borrowed("incomplete headers"),
             ParseError::LineEnding => Cow::Borrowed("invalid line ending(expected CLRL"),
             ParseError::BadName => Cow::Borrowed("invalid header field name"),
+            ParseError::Fold => Cow::Borrowed("unexpected fold line"),
             ParseError::BadEncoding => Cow::Borrowed("unsupported or invalid Transfer-Encoding"),
             ParseError::BadChunk => Cow::Borrowed("malformed chunked encoding"),
             ParseError::BadLength => Cow::Borrowed("invalid Content-Length"),
@@ -69,7 +68,7 @@ impl Display for ParseError {
 
 impl Error for ParseError {}
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct RequestLine {
     pub method: String,
     pub target: String,
@@ -99,7 +98,7 @@ impl FromStr for Method {
             "PUT" => Ok(Self::PUT),
             "DELETE" => Ok(Self::DELETE),
             "OPTIONS" => Ok(Self::OPTIONS),
-            _ => Err(ParseError::BadRequest(format!("unsupported method {}", s))),
+            _ => Err(ParseError::UnsupportedMethod(s.to_string())),
         }
     }
 }
@@ -114,6 +113,12 @@ pub struct Request {
 
 impl Request {
     pub fn parse(raw: &[u8]) -> Result<(Self, u8), ParseError> {
+        let mut total_bytes: usize = 0;
+        let (_request_line, _bytes_read) = Self::parse_request_line(raw)?;
+        total_bytes += _bytes_read;
+        let (_headers, _bytes_read) = Self::parse_headers(&raw[total_bytes..])?;
+        total_bytes += _bytes_read;
+        let (_body, _bytes_read) = Self::parse_request_body(&raw[total_bytes..])?;
         todo!()
     }
 
@@ -139,6 +144,7 @@ impl Request {
         })?;
 
         let mut parts = line.split(' ');
+
         // Exactly three non-empty fields separated by single spaces -> else "400".
         let method_str = parts
             .next()
@@ -158,12 +164,13 @@ impl Request {
                 "too many parts in the request line",
             )));
         }
+
         // Method only A-Z; target starts with '/' (or is "*" for OPTIONS) and every byte
         //         is 0x21..0x7e; version is HTTP/<digit>.<digit>  -> any failure is "400".
         let is_valid_method =
             !method_str.is_empty() && method_str.bytes().all(|b| b.is_ascii_uppercase());
         if !is_valid_method {
-            return Err(ParseError::BadRequest(String::from("invalid HTTP method")));
+            return Err(ParseError::BadRequest("invalid HTTP method".into()));
         }
 
         let valid_path_chars = target.bytes().all(|p| (0x21..=0x7e).contains(&p));
@@ -200,142 +207,84 @@ impl Request {
                 target: target.into(),
                 version: version.into(),
             },
-            (end + 2),
+            end + 2,
         ))
     }
 
-    fn parse_headers(buf: &[u8]) -> Result<(HashMap<String, String>, u8), ParseError> {
+    fn parse_headers(buf: &[u8]) -> Result<(HashMap<String, String>, usize), ParseError> {
+        let mut headers: HashMap<String, String> = HashMap::new();
+        let mut position: usize = 0;
+        loop {
+            let end = match find_crlf(buf, position) {
+                None => {
+                    if buf[position..].contains(&b'\n') {
+                        return Err(ParseError::LineEnding);
+                    }
+                    return Err(ParseError::Incomplete);
+                }
+                Some(e) => e,
+            };
+            let current_line = &buf[position..end];
+            position = end + 2;
+            if current_line.is_empty() {
+                break;
+            }
+            // CR or LF inside the line -> "400 line-ending"
+            if current_line.contains(&b'\n') || current_line.contains(&b'\r') {
+                return Err(ParseError::LineEnding);
+            }
+            // Line starts with space or tab -> "400 fold"
+            if current_line.starts_with(b" ") || current_line.starts_with(b"\t") {
+                return Err(ParseError::Fold);
+            }
+            // No colon -> "400 no-colon"
+            let first_colon_index = match current_line.iter().position(|&b| b == b':') {
+                None => return Err(ParseError::NoColon),
+                Some(index) => index,
+            };
+            // Split at the FIRST colon; empty name or a byte failing is_token -> "400 bad-name"
+            let name = &current_line[..first_colon_index];
+            let raw_value = &current_line[first_colon_index + 1..];
+            if name.is_empty() || !name.iter().all(|&b| is_token(b)) {
+                return Err(ParseError::BadName);
+            }
+            // Lowercase the name, trim spaces and tabs from both ends of the value, and
+            //         record it in hs (join repeated names with ", " in the order received)
+            let name = String::from_utf8(name.to_ascii_lowercase())
+                .map_err(|_| ParseError::BadRequest("invalid encoding".into()))?;
+            let value = str::from_utf8(trim_header_value(raw_value))
+                .map_err(|_| ParseError::BadRequest("invalid encoding".into()))?;
+
+            if name == "host" {
+                if headers.contains_key(&name) {
+                    return Err(ParseError::Host);
+                }
+                headers.insert(name, value.into());
+            } else if name == "content-length" {
+                if let Some(existing) = headers.get(&name) {
+                    if existing != value {
+                        return Err(ParseError::BadLength);
+                    }
+                } else {
+                    headers.insert(name, value.into());
+                }
+            } else if let Some(existing_value) = headers.get(&name) {
+                headers.insert(name, format!("{}, {}", existing_value, value));
+            } else {
+                headers.insert(name, value.into());
+            }
+        }
+
+        // "host" must have appeared exactly once, otherwise "400 host"
+        if !headers.contains_key("host") {
+            return Err(ParseError::Host);
+        }
+        Ok((headers, position))
+    }
+
+    fn parse_request_body(buf: &[u8]) -> Result<(&[u8], usize), ParseError> {
         todo!()
     }
-
-    fn parse_request_body(buf: &[u8]) -> Result<(&[u8], u8), ParseError> {
-        todo!()
-    }
-}
-
-// NOTE: Now it just returned a string response
-// Should rewrite to truly just parse request line
-// With return Result<(RequestLine, leftover: &[u8]), Box<dyn Err>>
-pub fn parse_request_line(line: &[u8]) -> String {
-    // a CR or LF left inside the line means it was not terminated by CRLF -> "400".
-    if line.contains(&b'\r') || line.contains(&b'\n') {
-        return "400".to_string();
-    }
-    // Exactly three non-empty fields separated by single spaces -> else "400".
-    let requests = line.split(|&b| b == b' ').collect::<Vec<&[u8]>>();
-    if requests.len() != 3 || requests.iter().any(|req| req.is_empty()) {
-        return "400".to_string();
-    }
-
-    let (method, path, version) = (requests[0], requests[1], requests[2]);
-
-    // Method only A-Z; target starts with '/' (or is "*" for OPTIONS) and every byte
-    //         is 0x21..0x7e; version is HTTP/<digit>.<digit>  -> any failure is "400".
-    if !method.iter().all(|m| m.is_ascii_uppercase()) {
-        return "400".to_string();
-    }
-
-    let valid_path_chars = path.iter().all(|&p| (0x21..=0x7e).contains(&p));
-    let valid_path_prefix = path.starts_with(b"/") || (method == b"OPTIONS" && path == b"*");
-    if !valid_path_chars || !valid_path_prefix {
-        return "400".to_string();
-    }
-
-    let valid_version = version.len() == 8
-        // Starts with HTTP/
-        && version.starts_with(b"HTTP/")
-        // Is a digit
-        && version[5].is_ascii_digit()
-        // Is a dot
-        && version[6] == b'.'
-        // Is a digit
-        && version[7].is_ascii_digit();
-    if !valid_version {
-        return "400".to_string();
-    }
-
-    // Method not in GET HEAD POST PUT DELETE OPTIONS PATCH -> "501".
-    let allowed_methods: &[&[u8]] = &[
-        b"GET", b"HEAD", b"POST", b"PUT", b"DELETE", b"OPTIONS", b"PATCH",
-    ];
-
-    if !allowed_methods.contains(&method) {
-        return "501".to_string();
-    }
-
-    // Version not HTTP/1.0 or HTTP/1.1 -> "505".
-    if version != b"HTTP/1.0" && version != b"HTTP/1.1" {
-        return "505".to_string();
-    }
-
-    format!(
-        "OK {} {} {}",
-        str::from_utf8(method).unwrap(),
-        str::from_utf8(path).unwrap(),
-        str::from_utf8(version).unwrap()
-    )
-}
-
-pub fn parse_headers(data: &[u8]) -> Vec<u8> {
-    let mut hs: Vec<(Vec<u8>, Vec<u8>, u32)> = Vec::new();
-    let mut pos = 0;
-    loop {
-        let end = match find_crlf(data, pos) {
-            Some(e) => e,
-            None => return b"400 incomplete".to_vec(), // ended before the empty line
-        };
-        let line = &data[pos..end];
-        pos = end + 2;
-        if line.is_empty() {
-            break; // the empty line: everything after it is not ours
-        }
-
-        // CR or LF inside the line -> "400 line-ending"
-        if line.contains(&b'\r') || line.contains(&b'\n') {
-            return b"400 line-ending".to_vec();
-        }
-
-        // Line starts with space or tab -> "400 fold"
-        if line.starts_with(b" ") || line.starts_with(b"\t") {
-            return b"400 fold".to_vec();
-        }
-
-        // No colon -> "400 no-colon"
-        let colon = match line.iter().position(|&b| b == b':') {
-            Some(idx) => idx,
-            None => return b"400 no-colon".to_vec(),
-        };
-
-        // Split at the FIRST colon; empty name or a byte failing is_token -> "400 bad-name"
-        let name = &line[..colon];
-        let raw_value = &line[colon + 1..];
-        if name.is_empty() || !name.iter().all(|&n| is_token(n)) {
-            return b"400 bad-name".to_vec();
-        }
-
-        // Lowercase the name, trim spaces and tabs from both ends of the value, and
-        //         record it in hs (join repeated names with ", " in the order received)
-        let lower_name = name.to_ascii_lowercase();
-        let val = trim_header_value(raw_value);
-        if let Some(existing) = hs.iter_mut().find(|(n, _, _)| n == &lower_name) {
-            existing.1.extend_from_slice(b", ");
-            existing.1.extend_from_slice(val);
-            existing.2 += 1;
-        } else {
-            hs.push((lower_name, val.to_vec(), 1));
-        }
-    }
-    // "host" must have appeared exactly once, otherwise "400 host"
-    let valid_host = hs
-        .iter()
-        .find(|(n, _, _)| n == b"host")
-        .is_some_and(|(_, _, count)| *count == 1);
-    if !valid_host {
-        return b"400 host".to_vec();
-    }
-
-    // one line per header: "name: value", or just "name:" when the value is empty
-    generate_headers_as_vec(hs)
 }
 
 pub fn parse_request_body(data: &[u8]) -> String {
@@ -480,4 +429,92 @@ pub fn parse_request_body(data: &[u8]) -> String {
 
 pub fn decode() {
     todo!()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_request_line_valid() {
+        let raw = b"GET /api/v1/users?page=1 HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let (req_line, bytes_read) = Request::parse_request_line(raw).unwrap();
+
+        assert_eq!(req_line.method, "GET"); // Disesuaikan dengan String
+        assert_eq!(req_line.target, "/api/v1/users?page=1");
+        assert_eq!(req_line.version, "HTTP/1.1");
+        assert_eq!(bytes_read, 35);
+    }
+
+    #[test]
+    fn test_request_line_options_asterisk() {
+        let raw = b"OPTIONS * HTTP/1.1\r\n";
+        let (req_line, _) = Request::parse_request_line(raw).unwrap();
+        assert_eq!(req_line.method, "OPTIONS");
+        assert_eq!(req_line.target, "*");
+    }
+
+    #[test]
+    fn test_request_line_errors() {
+        assert_eq!(
+            Request::parse_request_line(b"GET / HTTP/1.1\r"),
+            Err(ParseError::Incomplete)
+        );
+        assert_eq!(
+            Request::parse_request_line(b"GET / HTTP/1.1\n"),
+            Err(ParseError::LineEnding)
+        );
+        assert_eq!(
+            Request::parse_request_line(b"GET / HTTP/2.0\r\n"),
+            Err(ParseError::UnsupportedVersion)
+        );
+        // Jika FromStr sudah diubah ke UnsupportedMethod:
+        assert_eq!(
+            Request::parse_request_line(b"TRACE / HTTP/1.1\r\n"),
+            Err(ParseError::UnsupportedMethod("TRACE".into()))
+        );
+    }
+
+    #[test]
+    fn test_headers_valid_and_errors() {
+        let raw = concat!(
+            "Host: example.com\r\n",
+            "User-Agent:   Mozilla/5.0  \t \r\n",
+            "X-Custom: val1\r\n",
+            "x-custom: val2\r\n",
+            "Empty-Header:\r\n",
+            "\r\n",
+            "body_data_here"
+        )
+        .as_bytes();
+
+        let (headers, bytes_read) = Request::parse_headers(raw).unwrap();
+
+        assert_eq!(headers.get("host").unwrap(), "example.com");
+        assert_eq!(headers.get("user-agent").unwrap(), "Mozilla/5.0");
+        assert_eq!(headers.get("x-custom").unwrap(), "val1, val2");
+        assert_eq!(headers.get("empty-header").unwrap(), "");
+        assert_eq!(&raw[bytes_read..], b"body_data_here");
+
+        assert_eq!(
+            Request::parse_headers(b"Host: a.com\r\nHost: b.com\r\n\r\n"),
+            Err(ParseError::Host)
+        );
+        assert_eq!(
+            Request::parse_headers(b"User-Agent: curl/8.0\r\n\r\n"),
+            Err(ParseError::Host)
+        );
+        assert_eq!(
+            Request::parse_headers(b"Host: a.com\r\n folded\r\n\r\n"),
+            Err(ParseError::Fold)
+        );
+        assert_eq!(
+            Request::parse_headers(b"Host: a.com\r\nNoColonLine\r\n\r\n"),
+            Err(ParseError::NoColon)
+        );
+        assert_eq!(
+            Request::parse_headers(b"Host : a.com\r\n\r\n"),
+            Err(ParseError::BadName)
+        );
+    }
 }

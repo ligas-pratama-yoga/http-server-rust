@@ -4,8 +4,7 @@ use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::str::FromStr;
 
-use crate::utils::{esc, find_crlf, trim_header_value};
-use crate::utils::{hexval, is_token};
+use crate::utils::{find_crlf, hexval, is_token, trim_header_value};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ParseError {
@@ -105,21 +104,29 @@ impl FromStr for Method {
 
 #[derive(Debug)]
 pub struct Request {
-    pub method: Method,
     pub line: RequestLine,
     pub headers: HashMap<String, String>,
     pub body: Vec<u8>,
 }
 
 impl Request {
-    pub fn parse(raw: &[u8]) -> Result<(Self, u8), ParseError> {
+    pub fn parse(raw: &[u8]) -> Result<(Self, usize), ParseError> {
         let mut total_bytes: usize = 0;
-        let (_request_line, _bytes_read) = Self::parse_request_line(raw)?;
-        total_bytes += _bytes_read;
-        let (_headers, _bytes_read) = Self::parse_headers(&raw[total_bytes..])?;
-        total_bytes += _bytes_read;
-        let (_body, _bytes_read) = Self::parse_request_body(&raw[total_bytes..], _headers)?;
-        todo!()
+        let (request_line, bytes_read) = Self::parse_request_line(raw)?;
+        total_bytes += bytes_read;
+        let (headers, bytes_read) = Self::parse_headers(&raw[total_bytes..])?;
+        total_bytes += bytes_read;
+        let (body, bytes_read) = Self::parse_request_body(&raw[total_bytes..], &headers)?;
+        total_bytes += bytes_read;
+
+        Ok((
+            Request {
+                line: request_line,
+                headers,
+                body,
+            },
+            total_bytes,
+        ))
     }
 
     fn parse_request_line(buf: &[u8]) -> Result<(RequestLine, usize), ParseError> {
@@ -285,200 +292,80 @@ impl Request {
     // headers should be the headers collected using HashMap<String, String>
     fn parse_request_body(
         buf: &[u8],
-        headers: HashMap<String, String>,
-    ) -> Result<(&[u8], usize), ParseError> {
-        let mut post = 0;
-        // pos is now the index of the first byte after the empty line.
+        headers: &HashMap<String, String>,
+    ) -> Result<(Vec<u8>, usize), ParseError> {
+        let transfer = headers.get("transfer-encoding");
+        let length = headers.get("content-length");
+        let mut body = Vec::new();
+        let mut pos = 0;
 
-        // TODO 1: both headers present -> "400 both"
-        if headers.contains_key("content-length") && headers.contains_key("transfer-encoding") {
+        if transfer.is_some() && length.is_some() {
             return Err(ParseError::Both);
         }
-        // TODO 2: Transfer-Encoding present: exactly one header equal to "chunked"
-        //         (case-insensitive) else "400 bad-encoding". Then decode the chunks:
-        //         hexval of the size line (ignore ";extension"), that many data bytes, CRLF.
-        //         Zero chunk: consume trailer lines up to the empty line.
-        //         "400 bad-chunk" for a bad size or a missing CRLF, "400 truncated" for short input.
-        //         Success: "framing: chunked\nbody: \"...\"\nrest: N"   (esc for the body)
-        if let Some(raw_value) = headers.get("transfer-encoding") {
-            if !raw_value.eq_ignore_ascii_case("chunked") {
+
+        if let Some(value) = transfer {
+            if !value.eq_ignore_ascii_case("chunked") {
                 return Err(ParseError::BadEncoding);
             }
-            // TODO: Should find some way to implement this one
-        }
 
-        // TODO 3: Content-Length present: every value digits only and all equal else
-        //         "400 bad-length"; fewer bytes available than promised -> "400 truncated".
-        if let Some(raw_value) = headers.get("content-length") {
-            let mut parts = raw_value.split(',').map(str::trim);
+            loop {
+                let end = find_crlf(buf, pos).ok_or(ParseError::Truncated)?;
+                let size_line = &buf[pos..end];
+                pos = end + 2;
+
+                let size_bytes = size_line.split(|&b| b == b';').next().unwrap_or_default();
+                let size = hexval(size_bytes).ok_or(ParseError::BadChunk)?;
+
+                if size == 0 {
+                    loop {
+                        let end = find_crlf(buf, pos).ok_or(ParseError::Truncated)?;
+                        let empty = end == pos;
+                        pos = end + 2;
+                        if empty {
+                            break;
+                        }
+                    }
+                    break;
+                }
+
+                if buf.len() - pos < size {
+                    return Err(ParseError::Truncated);
+                }
+                body.extend_from_slice(&buf[pos..pos + size]);
+                pos += size;
+
+                let after = &buf[pos..];
+                if !after.starts_with(b"\r\n") {
+                    return Err(if b"\r\n".starts_with(after) {
+                        ParseError::Truncated
+                    } else {
+                        ParseError::BadChunk
+                    });
+                }
+                pos += 2;
+            }
+        } else if let Some(value) = length {
+            let mut parts = value.split(',').map(str::trim);
             let first = parts.next().unwrap_or("");
 
-            let valid = !first.is_empty()
-                && first.bytes().all(|b| b.is_ascii_digit())
-                && parts.all(|p| p == first);
-
-            if !valid {
+            if first.is_empty()
+                || !first.bytes().all(|b| b.is_ascii_digit())
+                || !parts.all(|p| p == first)
+            {
                 return Err(ParseError::BadLength);
             }
 
-            let Ok(size) = first.parse::<usize>() else {
-                return Err(ParseError::BadLength);
-            };
-
-            if buf.len() < size {
+            let size: usize = first.parse().map_err(|_| ParseError::BadLength)?;
+            if buf.len() - pos < size {
                 return Err(ParseError::Truncated);
             }
-        } else {
-            // TODO 4: neither: framing none
-        }
-
-        // TODO 4: neither: framing none (the line below already handles it)
-        todo!()
-    }
-}
-
-pub fn parse_request_body(data: &[u8]) -> String {
-    let mut cl: Vec<Vec<u8>> = Vec::new();
-    let mut te: Vec<Vec<u8>> = Vec::new();
-    let mut pos = 0;
-    loop {
-        let end = match find_crlf(data, pos) {
-            Some(e) => e,
-            None => return "400 truncated".to_string(),
-        };
-        let line = &data[pos..end];
-        pos = end + 2;
-        if line.is_empty() {
-            break;
-        }
-        let colon = match line.iter().position(|&b| b == b':') {
-            Some(c) => c,
-            None => continue,
-        };
-        let name: Vec<u8> = line[..colon]
-            .iter()
-            .map(|b| b.to_ascii_lowercase())
-            .collect();
-        let value = trim_header_value(&line[colon + 1..]).to_vec();
-        if name == b"content-length".to_vec() {
-            cl.push(value);
-        } else if name == b"transfer-encoding".to_vec() {
-            te.push(value);
-        }
-    }
-    // pos is now the index of the first byte after the empty line.
-
-    // TODO 1: both headers present -> "400 both"
-    if !cl.is_empty() && !te.is_empty() {
-        return "400 both".to_string();
-    }
-    // TODO 2: Transfer-Encoding present: exactly one header equal to "chunked"
-    //         (case-insensitive) else "400 bad-encoding". Then decode the chunks:
-    //         hexval of the size line (ignore ";extension"), that many data bytes, CRLF.
-    //         Zero chunk: consume trailer lines up to the empty line.
-    //         "400 bad-chunk" for a bad size or a missing CRLF, "400 truncated" for short input.
-    //         Success: "framing: chunked\nbody: \"...\"\nrest: N"   (esc for the body)
-    if !te.is_empty() {
-        if te.len() != 1 || !te[0].eq_ignore_ascii_case(b"chunked") {
-            return "400 bad-encoding".to_string();
-        }
-
-        let mut body: Vec<u8> = Vec::new();
-        loop {
-            let end = match find_crlf(data, pos) {
-                Some(e) => e,
-                None => return "400 truncated".to_string(),
-            };
-            let size_line = &data[pos..end];
-            pos = end + 2;
-
-            let size_bytes = match size_line.iter().position(|&b| b == b';') {
-                Some(semi) => &size_line[..semi],
-                None => size_line,
-            };
-
-            let size = match hexval(size_bytes) {
-                Some(s) => s,
-                None => return "400 bad-chunk".to_string(),
-            };
-
-            if size == 0 {
-                // Konsumsi trailer lines hingga bertemu baris kosong (\r\n)
-                loop {
-                    let trailer_end = match find_crlf(data, pos) {
-                        Some(e) => e,
-                        None => return "400 truncated".to_string(),
-                    };
-                    let trailer_line = &data[pos..trailer_end];
-                    pos = trailer_end + 2;
-                    if trailer_line.is_empty() {
-                        break;
-                    }
-                }
-                break;
-            }
-
-            // Pastikan sisa byte cukup untuk `size` byte data + 2 byte CRLF
-            if data.len().saturating_sub(pos) < size + 2 {
-                return "400 truncated".to_string();
-            }
-
-            // Ambil data chunk dan validasi bahwa tepat setelahnya adalah \r\n
-            body.extend_from_slice(&data[pos..pos + size]);
+            body.extend_from_slice(&buf[pos..pos + size]);
             pos += size;
-
-            if &data[pos..pos + 2] != b"\r\n" {
-                return "400 bad-chunk".to_string();
-            }
-            pos += 2;
         }
-        format!(
-            "framing: chunked\nbody: \"{}\"\nrest: {}",
-            esc(&body),
-            data.len() - pos
-        )
+
+        // neither header: empty body
+        Ok((body, pos))
     }
-    // TODO 3: Content-Length present: every value digits only and all equal else
-    //         "400 bad-length"; fewer bytes available than promised -> "400 truncated".
-    else if !cl.is_empty() {
-        for val in &cl {
-            if val.is_empty() || !val.iter().all(|b| b.is_ascii_digit()) {
-                return "400 bad-length".to_string();
-            }
-        }
-
-        if !cl.windows(2).all(|w| w[0] == w[1]) {
-            return "400 bad-length".to_string();
-        }
-
-        let size: usize = match std::str::from_utf8(&cl[0])
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-        {
-            Some(n) => n,
-            None => return "400 truncated".to_string(),
-        };
-
-        if data.len() - pos < size {
-            return "400 truncated".to_string();
-        }
-
-        let body = &data[pos..pos + size];
-        pos += size;
-        format!(
-            "framing: content-length\nbody: \"{}\"\nrest: {}",
-            esc(body), // sesuaikan dengan nama fungsi escape di template Anda
-            data.len() - pos
-        )
-    } else {
-        // TODO 4: neither: framing none
-        format!("framing: none\nbody: \"\"\nrest: {}", data.len() - pos)
-    }
-    // TODO 4: neither: framing none (the line below already handles it)
-}
-
-pub fn decode() {
-    todo!()
 }
 
 #[cfg(test)]
@@ -566,5 +453,147 @@ mod tests {
             Request::parse_headers(b"Host : a.com\r\n\r\n"),
             Err(ParseError::BadName)
         );
+    }
+
+    fn headers(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+    #[test]
+    fn test_body_none_and_both() {
+        assert_eq!(
+            Request::parse_request_body(b"leftover", &headers(&[])),
+            Ok((Vec::new(), 0))
+        );
+
+        let both = headers(&[("content-length", "5"), ("transfer-encoding", "chunked")]);
+        assert_eq!(
+            Request::parse_request_body(b"hello", &both),
+            Err(ParseError::Both)
+        );
+    }
+
+    #[test]
+    fn test_body_content_length() {
+        for value in ["5", "5, 5"] {
+            let h = headers(&[("content-length", value)]);
+            assert_eq!(
+                Request::parse_request_body(b"helloEXTRA", &h),
+                Ok((b"hello".to_vec(), 5)),
+                "value: {value:?}"
+            );
+        }
+
+        for value in [
+            "",
+            "abc",
+            "+5",
+            "-1",
+            "5, 6",
+            "5,",
+            "99999999999999999999999",
+        ] {
+            let h = headers(&[("content-length", value)]);
+            assert_eq!(
+                Request::parse_request_body(b"hello", &h),
+                Err(ParseError::BadLength),
+                "value: {value:?}"
+            );
+        }
+
+        let h = headers(&[("content-length", "10")]);
+        assert_eq!(
+            Request::parse_request_body(b"hello", &h),
+            Err(ParseError::Truncated)
+        );
+    }
+
+    #[test]
+    fn test_body_chunked_valid() {
+        let h = headers(&[("transfer-encoding", "Chunked")]);
+        let raw: &[u8] = b"5;x=y\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: 1\r\n\r\nabc";
+
+        let (body, read) = Request::parse_request_body(raw, &h).unwrap();
+
+        assert_eq!(body, b"hello world");
+        assert_eq!(&raw[read..], b"abc");
+    }
+
+    #[test]
+    fn test_body_chunked_errors() {
+        let h = headers(&[("transfer-encoding", "chunked")]);
+        let cases: [(&[u8], ParseError); 8] = [
+            (b"5", ParseError::Truncated),
+            (b"5\r\nhel", ParseError::Truncated),
+            (b"5\r\nhello", ParseError::Truncated),
+            (b"5\r\nhello\r", ParseError::Truncated),
+            (b"0\r\n", ParseError::Truncated),
+            (b"zz\r\n", ParseError::BadChunk),
+            (b"\r\n", ParseError::BadChunk),
+            (b"5\r\nhelloX\r\n", ParseError::BadChunk),
+        ];
+
+        for (raw, expected) in cases {
+            assert_eq!(
+                Request::parse_request_body(raw, &h),
+                Err(expected),
+                "input: {:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+
+        let gzip = headers(&[("transfer-encoding", "gzip")]);
+        assert_eq!(
+            Request::parse_request_body(b"", &gzip),
+            Err(ParseError::BadEncoding)
+        );
+    }
+
+    #[test]
+    fn test_parse_without_body() {
+        let raw = b"GET /index.html HTTP/1.1\r\nHost: example.com\r\n\r\n";
+
+        let (request, read) = Request::parse(raw).unwrap();
+
+        assert_eq!(request.line.method, "GET");
+        assert_eq!(request.line.target, "/index.html");
+        assert_eq!(request.line.version, "HTTP/1.1");
+        assert_eq!(request.headers.get("host").unwrap(), "example.com");
+        assert!(request.body.is_empty());
+        assert_eq!(read, raw.len());
+    }
+
+    #[test]
+    fn test_parse_pipelined_requests() {
+        let first: &[u8] = b"POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello";
+        let second: &[u8] =
+            b"POST /b HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n";
+        let raw = [first, second].concat();
+
+        let (request, read) = Request::parse(&raw).unwrap();
+        assert_eq!(request.line.target, "/a");
+        assert_eq!(request.body, b"hello");
+        assert_eq!(read, first.len());
+
+        let (request, read) = Request::parse(&raw[read..]).unwrap();
+        assert_eq!(request.line.target, "/b");
+        assert_eq!(request.body, b"abc");
+        assert_eq!(read, second.len());
+    }
+
+    #[test]
+    fn test_parse_every_prefix_is_incomplete() {
+        let raw: &[u8] =
+            b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n";
+
+        for end in 0..raw.len() {
+            assert!(
+                matches!(Request::parse(&raw[..end]), Err(e) if e.is_incomplete()),
+                "prefix length: {end}"
+            );
+        }
+        assert!(Request::parse(raw).is_ok());
     }
 }

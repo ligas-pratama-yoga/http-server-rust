@@ -3,8 +3,6 @@ pub mod utils;
 
 use std::io::{self, Read, Write};
 
-use crate::requests::parse_request_body;
-
 fn main() {
     // Read raw bytes into a Vec<u8>, never a String, so nothing rewrites \r\n.
     // let mut data = Vec::new();

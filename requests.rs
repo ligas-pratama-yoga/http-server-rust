@@ -110,6 +110,16 @@ pub struct Request {
 }
 
 impl Request {
+    pub fn header(&self, key: &str) -> Option<&str> {
+        self.headers
+            .get(&key.to_ascii_lowercase())
+            .map(String::as_str)
+    }
+
+    pub fn method(&self) -> &String {
+        &self.line.method
+    }
+
     pub fn parse(raw: &[u8]) -> Result<(Self, usize), ParseError> {
         let mut total_bytes: usize = 0;
         let (request_line, bytes_read) = Self::parse_request_line(raw)?;

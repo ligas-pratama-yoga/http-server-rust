@@ -118,7 +118,7 @@ impl Request {
         total_bytes += _bytes_read;
         let (_headers, _bytes_read) = Self::parse_headers(&raw[total_bytes..])?;
         total_bytes += _bytes_read;
-        let (_body, _bytes_read) = Self::parse_request_body(&raw[total_bytes..])?;
+        let (_body, _bytes_read) = Self::parse_request_body(&raw[total_bytes..], _headers)?;
         todo!()
     }
 
@@ -144,7 +144,6 @@ impl Request {
         })?;
 
         let mut parts = line.split(' ');
-
         // Exactly three non-empty fields separated by single spaces -> else "400".
         let method_str = parts
             .next()
@@ -282,7 +281,58 @@ impl Request {
         Ok((headers, position))
     }
 
-    fn parse_request_body(buf: &[u8]) -> Result<(&[u8], usize), ParseError> {
+    // buf should be slice between the last index of parse_headers and the rest
+    // headers should be the headers collected using HashMap<String, String>
+    fn parse_request_body(
+        buf: &[u8],
+        headers: HashMap<String, String>,
+    ) -> Result<(&[u8], usize), ParseError> {
+        let mut post = 0;
+        // pos is now the index of the first byte after the empty line.
+
+        // TODO 1: both headers present -> "400 both"
+        if headers.contains_key("content-length") && headers.contains_key("transfer-encoding") {
+            return Err(ParseError::Both);
+        }
+        // TODO 2: Transfer-Encoding present: exactly one header equal to "chunked"
+        //         (case-insensitive) else "400 bad-encoding". Then decode the chunks:
+        //         hexval of the size line (ignore ";extension"), that many data bytes, CRLF.
+        //         Zero chunk: consume trailer lines up to the empty line.
+        //         "400 bad-chunk" for a bad size or a missing CRLF, "400 truncated" for short input.
+        //         Success: "framing: chunked\nbody: \"...\"\nrest: N"   (esc for the body)
+        if let Some(raw_value) = headers.get("transfer-encoding") {
+            if !raw_value.eq_ignore_ascii_case("chunked") {
+                return Err(ParseError::BadEncoding);
+            }
+            // TODO: Should find some way to implement this one
+        }
+
+        // TODO 3: Content-Length present: every value digits only and all equal else
+        //         "400 bad-length"; fewer bytes available than promised -> "400 truncated".
+        if let Some(raw_value) = headers.get("content-length") {
+            let mut parts = raw_value.split(',').map(str::trim);
+            let first = parts.next().unwrap_or("");
+
+            let valid = !first.is_empty()
+                && first.bytes().all(|b| b.is_ascii_digit())
+                && parts.all(|p| p == first);
+
+            if !valid {
+                return Err(ParseError::BadLength);
+            }
+
+            let Ok(size) = first.parse::<usize>() else {
+                return Err(ParseError::BadLength);
+            };
+
+            if buf.len() < size {
+                return Err(ParseError::Truncated);
+            }
+        } else {
+            // TODO 4: neither: framing none
+        }
+
+        // TODO 4: neither: framing none (the line below already handles it)
         todo!()
     }
 }
